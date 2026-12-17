@@ -1,20 +1,62 @@
 import * as THREE from "three";
 import * as CANNON from "cannon-es";
+import { PhysicsObject } from "./PhysicsObject";
+import { Player } from "./Player";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import CannonDebugger from "cannon-es-debugger";
 
 export class GameEngine {
-  private renderer: THREE.WebGLRenderer;
-  private scene: THREE.Scene;
-  private camera: THREE.Camera;
-  private cube: THREE.Mesh;
-  private world: CANNON.World;
-  private sphereMesh: THREE.Mesh;
-  private sphereBody: CANNON.Body;
+  private renderer!: THREE.WebGLRenderer;
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private world!: CANNON.World;
+  private objects: PhysicsObject[] = [];
+  private player!: Player;
+  private controls!: OrbitControls;
+  private cameraOffset = new THREE.Vector3(0, 5, 8);
+  private targetCameraPos = new THREE.Vector3();
+  private lastPlayerPos = new THREE.Vector3();
+  private playerDelta = new THREE.Vector3();
+  private cannonDebugger!: ReturnType<typeof CannonDebugger>;
+
+  private keys = {
+    forward: false,
+    backward: false,
+    left: false,
+    right: false,
+  };
 
   constructor(container: HTMLElement) {
+    this.initScene();
+    this.initCamera();
+    this.initRenderer(container);
+    this.initLights();
+    this.initEnvironment();
+    this.initPhysics();
+    this.cannonDebugger = CannonDebugger(this.scene, this.world, {
+      color: 0x00ff00,
+    });
+    this.player = new Player(this.scene, this.world);
+    this.objects.push(
+      new PhysicsObject(this.scene, this.world, {
+        position: new THREE.Vector3(3, 8, -2),
+        color: 0xff5500,
+      }),
+    );
+
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
+    window.addEventListener("keypress", this.handleKeyPress);
+    this.renderer.setAnimationLoop(this.animate);
+  }
 
+  private initScene() {
     this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x87ceeb); // sky blue
+    this.scene.fog = new THREE.Fog(0x87ceeb, 20, 100); // matches the sky so the grid fades smoothly
+  }
+
+  private initCamera() {
     this.camera = new THREE.PerspectiveCamera(
       75,
       window.innerWidth / window.innerHeight,
@@ -23,84 +65,76 @@ export class GameEngine {
     );
     this.camera.position.set(0, 5, 7);
     this.camera.lookAt(0, 0, 0);
-
-    this.renderer = new THREE.WebGLRenderer();
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
-    container.appendChild(this.renderer.domElement);
-    const color = 0xffffff;
-    const intensity = 3;
-    const light = new THREE.DirectionalLight(color, intensity);
-    light.position.set(-1, 2, 4);
-    this.scene.add(light);
-
-    const geometry2 = new THREE.PlaneGeometry(10, 10);
-    const material2 = new THREE.MeshBasicMaterial({ color: 0xaaaaaa, side: THREE.DoubleSide });
-    const plane = new THREE.Mesh(geometry2, material2);
-    this.scene.add(plane);
-    plane.rotation.x = Math.PI / 2;
-
-    const size = 10;
-    const divisions = 10;
-    const gridHelper = new THREE.GridHelper(size, divisions);
-    gridHelper.position.y = 0.01;
-    this.scene.add(gridHelper);
-    const radius3 = 1; // m
-    const geometry3 = new THREE.SphereGeometry(radius3);
-    const material3 = new THREE.MeshNormalMaterial();
-    this.sphereMesh = new THREE.Mesh(geometry3, material3);
-    this.scene.add(this.sphereMesh);
-
-    this.world = new CANNON.World({
-      gravity: new CANNON.Vec3(0, -9.82, 0), // m/s²
-    });
-
-    const radius = 1; // m
-    this.sphereBody = new CANNON.Body({
-      mass: 5, // kg
-      shape: new CANNON.Sphere(radius),
-    });
-    this.sphereBody.position.set(0, 10, 0); // m
-    this.world.addBody(this.sphereBody);
-
-    // Create a static plane for the ground
-    const groundBody = new CANNON.Body({
-      type: CANNON.Body.STATIC, // can also be achieved by setting the mass to 0
-      shape: new CANNON.Plane(),
-    });
-    groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0); // make it face up
-    this.world.addBody(groundBody);
-
-    this.renderer.setAnimationLoop(this.animate);
   }
 
-  private animate = (time: number) => {
+  private initRenderer(container: HTMLElement) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    container.appendChild(this.renderer.domElement);
+  }
+
+  private initLights() {
+    // Subtle blue sky bounce + warm ground bounce keeps colors natural
+    const hemiLight = new THREE.HemisphereLight(0xddeeff, 0x8d8d8d, 2.5);
+    hemiLight.position.set(0, 20, 0);
+    this.scene.add(hemiLight);
+
+    // Soft warm sunlight
+    const dirLight = new THREE.DirectionalLight(0xfff4d6, 2);
+    dirLight.position.set(-1, 5, 4);
+    this.scene.add(dirLight);
+  }
+
+  private initEnvironment() {
+    // Large floor plane
+    const planeGeometry = new THREE.PlaneGeometry(2000, 2000);
+    const planeMaterial = new THREE.MeshPhongMaterial({
+      color: 0xffffff,
+      depthWrite: false,
+    });
+    const plane = new THREE.Mesh(planeGeometry, planeMaterial);
+    plane.rotation.x = -Math.PI / 2;
+    this.scene.add(plane);
+
+    // Subtle fading grid
+    const gridHelper = new THREE.GridHelper(200, 40, 0x000000, 0x000000);
+    const gridMaterial = gridHelper.material as THREE.Material;
+    gridMaterial.opacity = 0.2;
+    gridMaterial.transparent = true;
+    this.scene.add(gridHelper);
+  }
+
+  private initPhysics() {
+    this.world = new CANNON.World({
+      gravity: new CANNON.Vec3(0, -9.82, 0),
+    });
+
+    const groundBody = new CANNON.Body({
+      type: CANNON.Body.STATIC,
+      shape: new CANNON.Plane(),
+    });
+    groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+    this.world.addBody(groundBody);
+  }
+
+  private animate = () => {
     this.world.fixedStep();
+    this.cannonDebugger.update();
+    this.player.update(this.keys);
+    for (const obj of this.objects) {
+      obj.sync();
+    }
+    const playerPos = this.player.mesh.position;
+    this.playerDelta.subVectors(playerPos, this.controls.target);
 
-    const force = 20;
+    // 2. Move both the camera and the orbit target by that exact amount
+    this.camera.position.add(this.playerDelta);
+    this.controls.target.copy(playerPos);
 
-    if (this.keys.forward) {
-      this.sphereBody.applyForce(new CANNON.Vec3(0, 0, -force));
-    }
-    if (this.keys.backward) {
-      this.sphereBody.applyForce(new CANNON.Vec3(0, 0, force));
-    }
-    if (this.keys.left) {
-      this.sphereBody.applyForce(new CANNON.Vec3(-force, 0, 0));
-    }
-    if (this.keys.right) {
-      this.sphereBody.applyForce(new CANNON.Vec3(force, 0, 0));
-    }
-
-    this.sphereMesh.position.copy(this.sphereBody.position);
-    this.sphereMesh.quaternion.copy(this.sphereBody.quaternion);
+    this.controls.update();
     this.renderer.render(this.scene, this.camera);
-  };
-
-  private keys = {
-    forward: false,
-    backward: false,
-    left: false,
-    right: false,
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -116,10 +150,22 @@ export class GameEngine {
     if (e.code === "KeyA" || e.code === "ArrowLeft") this.keys.left = false;
     if (e.code === "KeyD" || e.code === "ArrowRight") this.keys.right = false;
   };
-
+  private handleKeyPress = (e: KeyboardEvent) => {
+    if (e.code == "KeyR") {
+      this.player.body.position.set(0, 5, 0);
+      this.player.body.velocity.set(0, 0, 0);
+      this.player.body.angularVelocity.set(0, 0, 0);
+      this.player.body.quaternion.set(0, 0, 0, 1);
+      this.player.sync();
+    }
+  };
   public dispose() {
     window.removeEventListener("keydown", this.handleKeyDown);
     window.removeEventListener("keyup", this.handleKeyUp);
+    window.removeEventListener("keypress", this.handleKeyPress);
+
+    this.controls.dispose();
     this.renderer.setAnimationLoop(null);
+    this.renderer.domElement.remove();
   }
 }
